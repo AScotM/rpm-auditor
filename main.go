@@ -100,6 +100,7 @@ type Report struct {
 	Findings     []Finding       `json:"findings"`
 	Commands     []CommandResult `json:"commands"`
 	Summary      Summary         `json:"summary"`
+	Fingerprint  string          `json:"inventory_fingerprint"`
 }
 
 type Summary struct {
@@ -155,6 +156,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "rpm-auditor:", err)
 		os.Exit(2)
 	}
+	if opts.SaveBaseline != "" && !opts.IncludePackages {
+		fmt.Fprintln(os.Stderr, "baseline requires package inventory")
+		os.Exit(2)
+	}
+	if opts.Compare != "" && !opts.IncludePackages {
+		fmt.Fprintln(os.Stderr, "comparison requires package inventory")
+		os.Exit(2)
+	}
 	if opts.SaveBaseline != "" {
 		if err := saveBaseline(opts.SaveBaseline, a.Report.Packages); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -168,6 +177,7 @@ func main() {
 		}
 	}
 	a.Sort()
+	a.Report.Fingerprint = inventoryFingerprint(a.Report.Packages)
 	a.Report.Summary = makeSummary(a.Report)
 	if err := a.Write(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -339,7 +349,7 @@ func (a *Auditor) collectPackages(ctx context.Context) error {
 			continue
 		}
 		fields := strings.Split(line, "\t")
-		if len(fields) < 16 {
+		if len(fields) != 16 {
 			a.finding("PARSE_PACKAGE", "warning", "rpm", "unexpected query output field count")
 			continue
 		}
@@ -474,9 +484,15 @@ func (a *Auditor) collectTransactions() {
 }
 func (a *Auditor) collectVerification(ctx context.Context) {
 	out, err := a.command(ctx, "rpm", "-Va")
-	if err != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		a.finding("VERIFY_TIMEOUT", "warning", "rpm -Va", ctx.Err().Error())
 		return
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			a.finding("VERIFY_ERROR", "warning", "rpm -Va", err.Error())
+		}
 	}
 	count := 0
 	for _, line := range strings.Split(out, "\n") {
@@ -485,16 +501,35 @@ func (a *Auditor) collectVerification(ctx context.Context) {
 			continue
 		}
 		count++
-		if strings.Contains(line, "missing") {
+		if strings.HasPrefix(line, "missing") {
 			a.finding("VERIFY_MISSING", "warning", "rpm -Va", truncate(line, 350))
-		} else {
-			a.finding("VERIFY_CHANGED", "info", "rpm -Va", truncate(line, 350))
+			continue
 		}
+		if len(line) < 9 {
+			a.finding("VERIFY_UNPARSED", "info", "rpm -Va", truncate(line, 350))
+			continue
+		}
+		flags := line[:9]
+		isConfig := strings.Contains(line, " c ") || strings.Contains(line, " c / ")
+		level := "warning"
+		if isConfig {
+			level = "info"
+		}
+		code := "VERIFY_CHANGED"
+		if strings.ContainsAny(flags, "MD5") {
+			code = "VERIFY_CONTENT"
+		} else if strings.ContainsAny(flags, "UG") {
+			code = "VERIFY_OWNERSHIP"
+		} else if strings.Contains(flags, "M") {
+			code = "VERIFY_MODE"
+		}
+		a.finding(code, level, "rpm -Va", truncate(line, 350))
 	}
 	if count > 0 {
-		a.finding("VERIFY_COUNT", "info", "rpm -Va", fmt.Sprintf("%d verification output lines; configuration changes may be legitimate", count))
+		a.finding("VERIFY_COUNT", "info", "rpm -Va", fmt.Sprintf("%d verification records; review expected configuration drift separately", count))
 	}
 }
+
 func (a *Auditor) collectUpdates(ctx context.Context) {
 	if _, err := exec.LookPath("dnf"); err != nil {
 		return
@@ -644,30 +679,39 @@ func (a *Auditor) compareBaseline(path string) error {
 	if err := json.Unmarshal(data, &old); err != nil {
 		return err
 	}
-	previous := map[string]Package{}
-	current := map[string]Package{}
+	previous := make(map[string]int, len(old))
+	current := make(map[string]int, len(a.Report.Packages))
 	for _, p := range old {
-		previous[p.Name+"."+p.Arch] = p
+		previous[packageIdentity(p)]++
 	}
 	for _, p := range a.Report.Packages {
-		current[p.Name+"."+p.Arch] = p
+		current[packageIdentity(p)]++
 	}
-	for k, p := range current {
-		before, ok := previous[k]
-		if !ok {
-			a.finding("BASELINE_ADDED", "info", k, "new installed package")
-			continue
-		}
-		if before.Epoch != p.Epoch || before.Version != p.Version || before.Release != p.Release {
-			a.finding("BASELINE_CHANGED", "info", k, fmt.Sprintf("%s-%s -> %s-%s", before.Version, before.Release, p.Version, p.Release))
-		}
-	}
+	keys := make([]string, 0, len(previous)+len(current))
+	seen := make(map[string]bool, len(previous)+len(current))
 	for k := range previous {
-		if _, ok := current[k]; !ok {
-			a.finding("BASELINE_REMOVED", "info", k, "package no longer installed")
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	for k := range current {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		difference := current[k] - previous[k]
+		if difference > 0 {
+			a.finding("BASELINE_ADDED", "info", k, fmt.Sprintf("%d additional installed instance(s)", difference))
+		} else if difference < 0 {
+			a.finding("BASELINE_REMOVED", "info", k, fmt.Sprintf("%d installed instance(s) removed", -difference))
 		}
 	}
 	return nil
+}
+
+func packageIdentity(p Package) string {
+	return strings.Join([]string{p.Name, p.Epoch, p.Version, p.Release, p.Arch}, "\x00")
 }
 
 func (a *Auditor) Write() error {
@@ -728,11 +772,14 @@ func (a *Auditor) writeNDJSON(w io.Writer) error {
 			return err
 		}
 	}
+	if err := enc.Encode(map[string]any{"kind": "fingerprint", "algorithm": "sha256", "value": a.Report.Fingerprint}); err != nil {
+		return err
+	}
 	return enc.Encode(map[string]any{"kind": "summary", "data": a.Report.Summary})
 }
 func (a *Auditor) writeText(w io.Writer) error {
 	s := a.Report.Summary
-	_, err := fmt.Fprintf(w, "RPM AUDITOR | %s | %s\nPackages: %d  Repositories: %d (%d enabled)  Transactions: %d\nFindings: %d (%d warnings)  Installed bytes: %d\n\n", a.Report.System.Hostname, a.Report.GeneratedAt, s.Packages, s.Repositories, s.EnabledRepos, s.Transactions, s.Findings, s.WarningCount, s.TotalInstalledBytes)
+	_, err := fmt.Fprintf(w, "RPM AUDITOR | %s | %s\nPackages: %d  Repositories: %d (%d enabled)  Transactions: %d\nFindings: %d (%d warnings)  Installed bytes: %d\nInventory SHA256: %s\n\n", a.Report.System.Hostname, a.Report.GeneratedAt, s.Packages, s.Repositories, s.EnabledRepos, s.Transactions, s.Findings, s.WarningCount, s.TotalInstalledBytes, a.Report.Fingerprint)
 	if err != nil {
 		return err
 	}
@@ -769,9 +816,9 @@ func (a *Auditor) writeText(w io.Writer) error {
 func inventoryFingerprint(packages []Package) string {
 	h := sha256.New()
 	sorted := append([]Package(nil), packages...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name+sorted[i].Arch < sorted[j].Name+sorted[j].Arch })
+	sort.Slice(sorted, func(i, j int) bool { return packageIdentity(sorted[i]) < packageIdentity(sorted[j]) })
 	for _, p := range sorted {
-		io.WriteString(h, p.Name+"\x00"+p.Epoch+"\x00"+p.Version+"\x00"+p.Release+"\x00"+p.Arch+"\n")
+		io.WriteString(h, packageIdentity(p)+"\n")
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
