@@ -1,0 +1,8 @@
+/rpm-auditor
+*.test
+coverage.out
+/audit.json
+/before.json
+/after.json
+/before-report.json
+/after-report.json
